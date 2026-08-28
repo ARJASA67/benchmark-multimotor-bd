@@ -1,0 +1,642 @@
+# ================================================================
+#  FUNCIONES DE INGESTA — una por motor
+# ================================================================
+
+CHUNK = 1000   # registros por lote en inserts masivos
+
+# ── PostgreSQL ──────────────────────────────────────────────────
+def ingestar_postgresql():
+    conn = psycopg2.connect(**PG_CONFIG)
+    conn.autocommit = False
+    cur  = conn.cursor()
+
+    # Crear tablas
+    with open(SQL_DDL_FILE, "r", encoding="utf-8") as f:
+        cur.execute(f.read())
+    conn.commit()
+
+    # Ejecutar inserts (el archivo ya tiene BEGIN/COMMIT)
+    with open(SQL_INSERT_FILE, "r", encoding="utf-8") as f:
+        sql = f.read()
+    conn.autocommit = True
+    cur.execute(sql)
+
+    cur.execute("SELECT COUNT(*) FROM boletos")
+    n = cur.fetchone()[0]
+    conn.close()
+    return n
+
+# ── MongoDB ─────────────────────────────────────────────────────
+def ingestar_mongodb():
+    client = MongoClient(MONGO_URI)
+    db     = client[MONGO_DB]
+
+    # Limpiar colecciones previas
+    for col in ["boletos","aficionados","equipos","estadios","secciones","partidos"]:
+        db[col].drop()
+
+    # Cargar colección principal (documentos anidados 6 niveles)
+    print("    [MongoDB] Cargando boletos (documentos anidados)...")
+    with open(MONGO_JSON_FILE, "r", encoding="utf-8") as f:
+        docs = json.load(f)
+
+    total = 0
+    for i in range(0, len(docs), CHUNK):
+        db["boletos"].insert_many(docs[i:i+CHUNK], ordered=False)
+        total += len(docs[i:i+CHUNK])
+
+    # Cargar catálogos desde NDJSON
+    for tabla, path in BQ_FILES.items():
+        if tabla == "boletos":
+            continue
+        records = []
+        with open(path, "r", encoding="utf-8") as f:
+            for line in f:
+                records.append(json.loads(line))
+        if records:
+            db[tabla].insert_many(records, ordered=False)
+
+    # Crear índices
+    db["boletos"].create_index("aficionado.email")
+    db["boletos"].create_index("partido.estadio.nombre_estadio")
+    db["boletos"].create_index("estado")
+    db["boletos"].create_index("fecha_compra")
+    db["boletos"].create_index("partido.fase")
+    db["aficionados"].create_index("email", unique=True)
+
+    client.close()
+    return total
+
+# ── Neo4j ───────────────────────────────────────────────────────
+def ingestar_neo4j():
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+
+    print("    [Neo4j] Cargando JSON...")
+    with open(NEO4J_JSON_FILE, "r", encoding="utf-8") as f:
+        data = json.load(f)
+
+    def run_batch(tx, query, batch):
+        tx.run(query, batch=batch)
+
+    with driver.session() as s:
+        # Limpiar
+        s.run("MATCH (n) DETACH DELETE n")
+
+        # Constraints
+        for q in [
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (a:Aficionado) REQUIRE a.email IS UNIQUE",
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (e:Equipo)     REQUIRE e.nombre_club IS UNIQUE",
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (s:Estadio)    REQUIRE s.nombre_estadio IS UNIQUE",
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (p:Partido)    REQUIRE p.partido_key IS UNIQUE",
+            "CREATE CONSTRAINT IF NOT EXISTS FOR (b:Boleto)     REQUIRE b.boleto_key IS UNIQUE",
+        ]:
+            s.run(q)
+
+    # Nodos Aficionado
+    nodos = data["nodos"]["Aficionado"]
+    q = """UNWIND $batch AS r
+           MERGE (a:Aficionado {email: r.email})
+           SET a.nombre_completo = r.nombre_completo,
+               a.telefono        = r.telefono,
+               a.ciudad_origen   = r.ciudad_origen,
+               a.fecha_registro  = r.fecha_registro"""
+    with driver.session() as s:
+        for i in range(0, len(nodos), CHUNK):
+            s.execute_write(run_batch, q, nodos[i:i+CHUNK])
+    print(f"    [Neo4j] Aficionados: {len(nodos):,}")
+
+    # Nodos Equipo
+    nodos = data["nodos"]["Equipo"]
+    q = """UNWIND $batch AS r
+           MERGE (e:Equipo {nombre_club: r.nombre_club})
+           SET e.anio_fundacion = r.anio_fundacion,
+               e.colores        = r.colores,
+               e.pais           = r.pais"""
+    with driver.session() as s:
+        for i in range(0, len(nodos), CHUNK):
+            s.execute_write(run_batch, q, nodos[i:i+CHUNK])
+
+    # Nodos Estadio
+    nodos = data["nodos"]["Estadio"]
+    q = """UNWIND $batch AS r
+           MERGE (s:Estadio {nombre_estadio: r.nombre_estadio})
+           SET s.ciudad          = r.ciudad,
+               s.capacidad_total = r.capacidad_total,
+               s.pais            = r.pais"""
+    with driver.session() as s:
+        for i in range(0, len(nodos), CHUNK):
+            s.execute_write(run_batch, q, nodos[i:i+CHUNK])
+
+    # Nodos Partido
+    nodos = data["nodos"]["Partido"]
+    q = """UNWIND $batch AS r
+           MERGE (p:Partido {partido_key: r.equipo_local + '|' + r.equipo_visitante + '|' + r.fecha_hora})
+           SET p.equipo_local     = r.equipo_local,
+               p.equipo_visitante = r.equipo_visitante,
+               p.fecha_hora       = r.fecha_hora,
+               p.nombre_estadio   = r.nombre_estadio,
+               p.goles_local      = r.goles_local,
+               p.goles_visitante  = r.goles_visitante,
+               p.fase             = r.fase"""
+    with driver.session() as s:
+        for i in range(0, len(nodos), CHUNK):
+            s.execute_write(run_batch, q, nodos[i:i+CHUNK])
+    print(f"    [Neo4j] Partidos: {len(nodos):,}")
+
+    # Nodos Boleto
+    nodos = data["nodos"]["Boleto"]
+    q = """UNWIND $batch AS r
+           MERGE (b:Boleto {boleto_key: r._partido_key + '|' + r.asiento})
+           SET b.fecha_compra  = r.fecha_compra,
+               b.precio_pagado = r.precio_pagado,
+               b.metodo_pago   = r.metodo_pago,
+               b.asiento       = r.asiento,
+               b.estado        = r.estado"""
+    with driver.session() as s:
+        for i in range(0, len(nodos), CHUNK):
+            s.execute_write(run_batch, q, nodos[i:i+CHUNK])
+    print(f"    [Neo4j] Boletos: {len(nodos):,}")
+
+    # Relaciones JUEGA_COMO_LOCAL / VISITANTE
+    for tipo_rel, key_eq in [("JUEGA_COMO_LOCAL","equipo"),("JUEGA_COMO_VISITANTE","equipo")]:
+        rels = data["relaciones"][tipo_rel]
+        q = f"""UNWIND $batch AS r
+                MATCH (e:Equipo  {{nombre_club:  r.equipo}}),
+                      (p:Partido {{partido_key:  r.partido}})
+                MERGE (e)-[:{tipo_rel}]->(p)"""
+        with driver.session() as s:
+            for i in range(0, len(rels), CHUNK):
+                s.execute_write(run_batch, q, rels[i:i+CHUNK])
+
+    # Relación SE_JUEGA_EN
+    rels = data["relaciones"]["SE_JUEGA_EN"]
+    q = """UNWIND $batch AS r
+           MATCH (p:Partido {partido_key:    r.partido}),
+                 (s:Estadio {nombre_estadio: r.estadio})
+           MERGE (p)-[:SE_JUEGA_EN]->(s)"""
+    with driver.session() as s:
+        for i in range(0, len(rels), CHUNK):
+            s.execute_write(run_batch, q, rels[i:i+CHUNK])
+
+    # Relación COMPRO
+    rels = data["relaciones"]["COMPRO"]
+    q = """UNWIND $batch AS r
+           MATCH (a:Aficionado {email:      r.email}),
+                 (b:Boleto     {boleto_key: r.boleto_key})
+           MERGE (a)-[:COMPRO]->(b)"""
+    with driver.session() as s:
+        for i in range(0, len(rels), CHUNK):
+            s.execute_write(run_batch, q, rels[i:i+CHUNK])
+
+    # Relación ES_PARA_PARTIDO
+    rels = data["relaciones"]["ES_PARA_PARTIDO"]
+    q = """UNWIND $batch AS r
+           MATCH (b:Boleto  {boleto_key:  r.boleto_key}),
+                 (p:Partido {partido_key: r.partido})
+           MERGE (b)-[:ES_PARA_PARTIDO]->(p)"""
+    with driver.session() as s:
+        for i in range(0, len(rels), CHUNK):
+            s.execute_write(run_batch, q, rels[i:i+CHUNK])
+
+    driver.close()
+    return len(data["nodos"]["Boleto"])
+
+# ── BigQuery ────────────────────────────────────────────────────
+def ingestar_bigquery():
+    client = bigquery.Client(project=BQ_PROJECT)
+    dataset_ref = f"{BQ_PROJECT}.{BQ_DATASET}"
+
+    # Crear dataset si no existe
+    try:
+        client.create_dataset(BQ_DATASET, exists_ok=True)
+    except Exception:
+        pass
+
+    # Crear tablas desde DDL
+    with open(f"{BASE_PATH}/futbol_bigquery_schema.sql", "r", encoding="utf-8") as f:
+        ddl = f.read()
+    # Ejecutar solo los CREATE TABLE
+    for stmt in ddl.split(";"):
+        stmt = stmt.strip()
+        if stmt.upper().startswith("CREATE") and "TABLE" in stmt.upper():
+            try:
+                client.query(stmt).result()
+            except Exception as e:
+                pass  # tabla ya existe
+
+    total = 0
+    schema_map = {
+        "aficionados": [
+            bigquery.SchemaField("nombre_completo", "STRING"),
+            bigquery.SchemaField("email",           "STRING"),
+            bigquery.SchemaField("telefono",        "STRING"),
+            bigquery.SchemaField("ciudad_origen",   "STRING"),
+            bigquery.SchemaField("fecha_registro",  "DATE"),
+        ],
+        "equipos": [
+            bigquery.SchemaField("nombre_club",    "STRING"),
+            bigquery.SchemaField("anio_fundacion", "INTEGER"),
+            bigquery.SchemaField("colores",        "STRING"),
+            bigquery.SchemaField("pais",           "STRING"),
+        ],
+        "estadios": [
+            bigquery.SchemaField("nombre_estadio",  "STRING"),
+            bigquery.SchemaField("ciudad",          "STRING"),
+            bigquery.SchemaField("capacidad_total", "INTEGER"),
+            bigquery.SchemaField("pais",            "STRING"),
+        ],
+        "secciones": [
+            bigquery.SchemaField("nombre_seccion", "STRING"),
+            bigquery.SchemaField("nombre_estadio", "STRING"),
+            bigquery.SchemaField("capacidad",      "INTEGER"),
+            bigquery.SchemaField("precio_base",    "FLOAT"),
+        ],
+        "partidos": [
+            bigquery.SchemaField("equipo_local",      "STRING"),
+            bigquery.SchemaField("equipo_visitante",  "STRING"),
+            bigquery.SchemaField("fecha_hora",        "DATETIME"),
+            bigquery.SchemaField("nombre_estadio",    "STRING"),
+            bigquery.SchemaField("goles_local",       "INTEGER"),
+            bigquery.SchemaField("goles_visitante",   "INTEGER"),
+            bigquery.SchemaField("fase",              "STRING"),
+        ],
+        "boletos": [
+            bigquery.SchemaField("equipo_local",      "STRING"),
+            bigquery.SchemaField("equipo_visitante",  "STRING"),
+            bigquery.SchemaField("fecha_hora",        "DATETIME"),
+            bigquery.SchemaField("nombre_seccion",    "STRING"),
+            bigquery.SchemaField("nombre_estadio",    "STRING"),
+            bigquery.SchemaField("email_aficionado",  "STRING"),
+            bigquery.SchemaField("fecha_compra",      "DATETIME"),
+            bigquery.SchemaField("precio_pagado",     "FLOAT"),
+            bigquery.SchemaField("metodo_pago",       "STRING"),
+            bigquery.SchemaField("asiento",           "STRING"),
+            bigquery.SchemaField("estado",            "STRING"),
+        ],
+    }
+
+    for tabla, path in BQ_FILES.items():
+        table_id = f"{dataset_ref}.{tabla}"
+        job_config = bigquery.LoadJobConfig(
+            schema=schema_map[tabla],
+            source_format=bigquery.SourceFormat.NEWLINE_DELIMITED_JSON,
+            write_disposition=bigquery.WriteDisposition.WRITE_TRUNCATE,
+        )
+        with open(path, "rb") as f:
+            job = client.load_table_from_file(f, table_id, job_config=job_config)
+        job.result()  # esperar
+        n = client.get_table(table_id).num_rows
+        total += n
+        print(f"    [BigQuery] {tabla}: {n:,} registros")
+
+    return total
+
+print("✅ Funciones de ingesta definidas.")
+
+
+print("=" * 70)
+print(f" INGESTA SIMULTÁNEA — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+print("=" * 70)
+
+tareas_ingesta = {
+    "PostgreSQL": ingestar_postgresql,
+    "MongoDB":    ingestar_mongodb,
+    "Neo4j":      ingestar_neo4j,
+    "BigQuery":   ingestar_bigquery,
+}
+
+def ejecutar_ingesta(motor, fn):
+    try:
+        print(f"\n  ▶ [{motor}] Iniciando ingesta...")
+        t, n = medir(fn)
+        registrar("ingesta", "Ingesta total", motor, t)
+        return motor, t, n, None
+    except Exception as e:
+        with lock:
+            resultados["errores"]["ingesta"].append(f"{motor}: {e}")
+        print(f"  ✗ [{motor}] ERROR: {e}")
+        return motor, None, 0, str(e)
+
+t_inicio_global = time.perf_counter()
+
+with ThreadPoolExecutor(max_workers=4) as executor:
+    futures = {executor.submit(ejecutar_ingesta, m, fn): m
+               for m, fn in tareas_ingesta.items()}
+    for future in as_completed(futures):
+        motor, t, n, err = future.result()
+        if not err:
+            print(f"  ✅ [{motor}] completado — {n:,} registros en {t:.2f}s")
+
+t_total_ingesta = time.perf_counter() - t_inicio_global
+print(f"\n⏱  Tiempo total de ingesta paralela: {t_total_ingesta:.2f}s")
+print("=" * 70)
+
+print("Reintentando ingesta de PostgreSQL...")
+try:
+    t, n = medir(ingestar_postgresql)
+    registrar("ingesta", "Ingesta total", "PostgreSQL", t)
+    print(f"✅ [PostgreSQL] completado — {n:,} registros en {t:.2f}s")
+except Exception as e:
+    print(f"✗ [PostgreSQL] ERROR: {e}")
+
+# ================================================================
+#  5 CONSULTAS EQUIVALENTES EN LOS 4 MOTORES
+# ================================================================
+#
+#  Q1 — COUNT simple          (boletos por estado)
+#  Q2 — SUM + GROUP BY        (ingresos por estadio)
+#  Q3 — JOIN + filtro         (boletos de aficionados de una ciudad)
+#  Q4 — Traversal / JOIN 4+   (aficionado → boleto → partido → equipo)
+#  Q5 — Top 10 agregado       (10 aficionados con mayor gasto)
+#
+# ================================================================
+
+EMAIL_MUESTRA = None   # se llenará al leer la primera fila
+
+# ── Q1: COUNT por estado ────────────────────────────────────────
+def q1_postgresql():
+    conn = psycopg2.connect(**PG_CONFIG)
+    cur  = conn.cursor()
+    cur.execute("SELECT estado, COUNT(*) FROM boletos GROUP BY estado ORDER BY 2 DESC")
+    res = cur.fetchall(); conn.close(); return res
+
+def q1_mongodb():
+    client = MongoClient(MONGO_URI); db = client[MONGO_DB]
+    pipeline = [{"$group": {"_id": "$estado", "total": {"$sum": 1}}},
+                {"$sort": {"total": -1}}]
+    res = list(db.boletos.aggregate(pipeline)); client.close(); return res
+
+def q1_neo4j():
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    with driver.session() as s:
+        res = s.run("MATCH (b:Boleto) RETURN b.estado AS estado, COUNT(b) AS total "
+                    "ORDER BY total DESC").data()
+    driver.close(); return res
+
+def q1_bigquery():
+    client = bigquery.Client(project=BQ_PROJECT)
+    q = f"SELECT estado, COUNT(*) AS total FROM `{BQ_PROJECT}.{BQ_DATASET}.boletos` "\
+        f"GROUP BY estado ORDER BY total DESC"
+    res = client.query(q).result().to_dataframe(); return res
+
+# ── Q2: Ingresos por estadio ────────────────────────────────────
+def q2_postgresql():
+    conn = psycopg2.connect(**PG_CONFIG)
+    cur  = conn.cursor()
+    cur.execute("SELECT nombre_estadio, SUM(precio_pagado) AS ingresos, COUNT(*) AS boletos "
+                "FROM boletos GROUP BY nombre_estadio ORDER BY ingresos DESC")
+    res = cur.fetchall(); conn.close(); return res
+
+def q2_mongodb():
+    client = MongoClient(MONGO_URI); db = client[MONGO_DB]
+    pipeline = [
+        {"$group": {"_id": "$partido.estadio.nombre_estadio",
+                    "ingresos": {"$sum": "$precio_pagado"},
+                    "boletos":  {"$sum": 1}}},
+        {"$sort": {"ingresos": -1}}
+    ]
+    res = list(db.boletos.aggregate(pipeline)); client.close(); return res
+
+def q2_neo4j():
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    with driver.session() as s:
+        res = s.run("""
+            MATCH (b:Boleto)-[:ES_PARA_PARTIDO]->(p:Partido)-[:SE_JUEGA_EN]->(s:Estadio)
+            RETURN s.nombre_estadio AS estadio,
+                   SUM(b.precio_pagado) AS ingresos,
+                   COUNT(b) AS boletos
+            ORDER BY ingresos DESC""").data()
+    driver.close(); return res
+
+def q2_bigquery():
+    client = bigquery.Client(project=BQ_PROJECT)
+    q = f"""SELECT nombre_estadio, SUM(precio_pagado) AS ingresos, COUNT(*) AS boletos
+            FROM `{BQ_PROJECT}.{BQ_DATASET}.boletos`
+            GROUP BY nombre_estadio ORDER BY ingresos DESC"""
+    return client.query(q).result().to_dataframe()
+
+# ── Q3: JOIN — boletos de aficionados de una ciudad ─────────────
+CIUDAD_FILTRO = "Madrid"
+
+def q3_postgresql():
+    conn = psycopg2.connect(**PG_CONFIG)
+    cur  = conn.cursor()
+    cur.execute("""
+        SELECT a.nombre_completo, COUNT(b.id_boleto) AS boletos,
+               SUM(b.precio_pagado) AS gasto
+        FROM boletos b
+        JOIN aficionados a ON b.email_aficionado = a.email
+        WHERE a.ciudad_origen ILIKE %s
+        GROUP BY a.nombre_completo ORDER BY gasto DESC LIMIT 20""",
+        (f"%{CIUDAD_FILTRO}%",))
+    res = cur.fetchall(); conn.close(); return res
+
+def q3_mongodb():
+    client = MongoClient(MONGO_URI); db = client[MONGO_DB]
+    pipeline = [
+        {"$match": {"aficionado.ciudad_origen":
+                    {"$regex": CIUDAD_FILTRO, "$options": "i"}}},
+        {"$group": {"_id":   "$aficionado.email",
+                    "nombre": {"$first": "$aficionado.nombre_completo"},
+                    "boletos": {"$sum": 1},
+                    "gasto":   {"$sum": "$precio_pagado"}}},
+        {"$sort": {"gasto": -1}}, {"$limit": 20}
+    ]
+    res = list(db.boletos.aggregate(pipeline)); client.close(); return res
+
+def q3_neo4j():
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    with driver.session() as s:
+        res = s.run("""
+            MATCH (a:Aficionado)-[:COMPRO]->(b:Boleto)
+            WHERE toLower(a.ciudad_origen) CONTAINS toLower($ciudad)
+            RETURN a.nombre_completo AS nombre,
+                   COUNT(b) AS boletos,
+                   SUM(b.precio_pagado) AS gasto
+            ORDER BY gasto DESC LIMIT 20""",
+            ciudad=CIUDAD_FILTRO).data()
+    driver.close(); return res
+
+def q3_bigquery():
+    client = bigquery.Client(project=BQ_PROJECT)
+    q = f"""
+        SELECT a.nombre_completo, COUNT(b.email_aficionado) AS boletos,
+               SUM(b.precio_pagado) AS gasto
+        FROM `{BQ_PROJECT}.{BQ_DATASET}.boletos` b
+        JOIN `{BQ_PROJECT}.{BQ_DATASET}.aficionados` a
+          ON b.email_aficionado = a.email
+        WHERE LOWER(a.ciudad_origen) LIKE '%{CIUDAD_FILTRO.lower()}%'
+        GROUP BY a.nombre_completo ORDER BY gasto DESC LIMIT 20"""
+    return client.query(q).result().to_dataframe()
+
+# ── Q4: Traversal 4 niveles — aficionado→boleto→partido→equipo ──
+def q4_postgresql():
+    conn = psycopg2.connect(**PG_CONFIG)
+    cur  = conn.cursor()
+    cur.execute("""
+        SELECT a.nombre_completo, a.ciudad_origen,
+               eq.nombre_club, eq.pais,
+               COUNT(b.id_boleto) AS boletos,
+               SUM(b.precio_pagado) AS gasto
+        FROM boletos b
+        JOIN aficionados a  ON b.email_aficionado = a.email
+        JOIN partidos    p  ON b.equipo_local     = p.equipo_local
+                           AND b.equipo_visitante = p.equipo_visitante
+                           AND b.fecha_hora       = p.fecha_hora
+        JOIN equipos     eq ON eq.nombre_club     = p.equipo_local
+        GROUP BY a.nombre_completo, a.ciudad_origen, eq.nombre_club, eq.pais
+        ORDER BY gasto DESC LIMIT 25""")
+    res = cur.fetchall(); conn.close(); return res
+
+def q4_mongodb():
+    client = MongoClient(MONGO_URI); db = client[MONGO_DB]
+    pipeline = [
+        {"$group": {
+            "_id": {
+                "email":      "$aficionado.email",
+                "nombre":     "$aficionado.nombre_completo",
+                "ciudad":     "$aficionado.ciudad_origen",
+                "equipo":     "$partido.equipo_local.nombre_club",
+                "pais_equipo":"$partido.equipo_local.pais"
+            },
+            "boletos": {"$sum": 1},
+            "gasto":   {"$sum": "$precio_pagado"}
+        }},
+        {"$sort": {"gasto": -1}}, {"$limit": 25}
+    ]
+    res = list(db.boletos.aggregate(pipeline)); client.close(); return res
+
+def q4_neo4j():
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    with driver.session() as s:
+        res = s.run("""
+            MATCH (a:Aficionado)-[:COMPRO]->(b:Boleto)
+                  -[:ES_PARA_PARTIDO]->(p:Partido)
+                  <-[:JUEGA_COMO_LOCAL]-(e:Equipo)
+            RETURN a.nombre_completo AS nombre,
+                   a.ciudad_origen   AS ciudad,
+                   e.nombre_club     AS equipo,
+                   e.pais            AS pais,
+                   COUNT(b)          AS boletos,
+                   SUM(b.precio_pagado) AS gasto
+            ORDER BY gasto DESC LIMIT 25""").data()
+    driver.close(); return res
+
+def q4_bigquery():
+    client = bigquery.Client(project=BQ_PROJECT)
+    q = f"""
+        SELECT a.nombre_completo, a.ciudad_origen,
+               eq.nombre_club, eq.pais,
+               COUNT(b.email_aficionado) AS boletos,
+               SUM(b.precio_pagado) AS gasto
+        FROM `{BQ_PROJECT}.{BQ_DATASET}.boletos` b
+        JOIN `{BQ_PROJECT}.{BQ_DATASET}.aficionados` a  ON b.email_aficionado = a.email
+        JOIN `{BQ_PROJECT}.{BQ_DATASET}.partidos`    p  ON b.equipo_local     = p.equipo_local
+                                                        AND b.equipo_visitante = p.equipo_visitante
+                                                        AND b.fecha_hora       = p.fecha_hora
+        JOIN `{BQ_PROJECT}.{BQ_DATASET}.equipos`     eq ON eq.nombre_club     = p.equipo_local
+        GROUP BY 1,2,3,4 ORDER BY gasto DESC LIMIT 25"""
+    return client.query(q).result().to_dataframe()
+
+# ── Q5: Top 10 aficionados por gasto total ──────────────────────
+def q5_postgresql():
+    conn = psycopg2.connect(**PG_CONFIG)
+    cur  = conn.cursor()
+    cur.execute("""
+        SELECT a.nombre_completo, a.ciudad_origen,
+               COUNT(b.id_boleto) AS boletos,
+               SUM(b.precio_pagado) AS gasto_total
+        FROM boletos b
+        JOIN aficionados a ON b.email_aficionado = a.email
+        GROUP BY a.nombre_completo, a.ciudad_origen
+        ORDER BY gasto_total DESC LIMIT 10""")
+    res = cur.fetchall(); conn.close(); return res
+
+def q5_mongodb():
+    client = MongoClient(MONGO_URI); db = client[MONGO_DB]
+    pipeline = [
+        {"$group": {"_id":    "$aficionado.email",
+                    "nombre": {"$first": "$aficionado.nombre_completo"},
+                    "ciudad": {"$first": "$aficionado.ciudad_origen"},
+                    "boletos": {"$sum": 1},
+                    "gasto":   {"$sum": "$precio_pagado"}}},
+        {"$sort": {"gasto": -1}}, {"$limit": 10}
+    ]
+    res = list(db.boletos.aggregate(pipeline)); client.close(); return res
+
+def q5_neo4j():
+    driver = GraphDatabase.driver(NEO4J_URI, auth=(NEO4J_USER, NEO4J_PASSWORD))
+    with driver.session() as s:
+        res = s.run("""
+            MATCH (a:Aficionado)-[:COMPRO]->(b:Boleto)
+            RETURN a.nombre_completo AS nombre,
+                   a.ciudad_origen   AS ciudad,
+                   COUNT(b) AS boletos,
+                   SUM(b.precio_pagado) AS gasto_total
+            ORDER BY gasto_total DESC LIMIT 10""").data()
+    driver.close(); return res
+
+def q5_bigquery():
+    client = bigquery.Client(project=BQ_PROJECT)
+    q = f"""
+        SELECT a.nombre_completo, a.ciudad_origen,
+               COUNT(b.email_aficionado) AS boletos,
+               SUM(b.precio_pagado) AS gasto_total
+        FROM `{BQ_PROJECT}.{BQ_DATASET}.boletos` b
+        JOIN `{BQ_PROJECT}.{BQ_DATASET}.aficionados` a ON b.email_aficionado = a.email
+        GROUP BY 1,2 ORDER BY gasto_total DESC LIMIT 10"""
+    return client.query(q).result().to_dataframe()
+
+# ── Mapa de consultas ────────────────────────────────────────────
+CONSULTAS = {
+    "Q1 COUNT por estado":        {"PostgreSQL": q1_postgresql, "MongoDB": q1_mongodb,
+                                    "Neo4j": q1_neo4j,           "BigQuery": q1_bigquery},
+    "Q2 Ingresos por estadio":    {"PostgreSQL": q2_postgresql, "MongoDB": q2_mongodb,
+                                    "Neo4j": q2_neo4j,           "BigQuery": q2_bigquery},
+    "Q3 JOIN ciudad aficionado":  {"PostgreSQL": q3_postgresql, "MongoDB": q3_mongodb,
+                                    "Neo4j": q3_neo4j,           "BigQuery": q3_bigquery},
+    "Q4 Traversal 4 niveles":     {"PostgreSQL": q4_postgresql, "MongoDB": q4_mongodb,
+                                    "Neo4j": q4_neo4j,           "BigQuery": q4_bigquery},
+    "Q5 Top 10 aficionados":      {"PostgreSQL": q5_postgresql, "MongoDB": q5_mongodb,
+                                    "Neo4j": q5_neo4j,           "BigQuery": q5_bigquery},
+}
+
+print("✅ 5 consultas equivalentes definidas para los 4 motores.")
+
+print("=" * 70)
+print(f" CONSULTAS SIMULTÁNEAS — {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}")
+print("=" * 70)
+
+def ejecutar_consulta(nombre_q, motor, fn):
+    try:
+        t, res = medir(fn)
+        registrar("consulta", nombre_q, motor, t)
+        return nombre_q, motor, t, None
+    except Exception as e:
+        with lock:
+            resultados["errores"][nombre_q].append(f"{motor}: {e}")
+        print(f"  ✗ [{motor}] {nombre_q}: {e}")
+        return nombre_q, motor, None, str(e)
+
+# Crear todas las tareas (5 consultas × 4 motores = 20 tareas)
+tareas = []
+for nombre_q, motores_fn in CONSULTAS.items():
+    for motor, fn in motores_fn.items():
+        tareas.append((nombre_q, motor, fn))
+
+print(f"  Ejecutando {len(tareas)} tareas en paralelo...\n")
+print(f"  {'Motor':<14} {'Consulta':<45} {'Tiempo':>12}")
+print("  " + "─" * 72)
+
+t0_consultas = time.perf_counter()
+
+with ThreadPoolExecutor(max_workers=8) as executor:
+    futures = [executor.submit(ejecutar_consulta, nq, m, fn)
+               for nq, m, fn in tareas]
+    for f in as_completed(futures):
+        f.result()  # propagar excepciones si las hay
+
+t_total_consultas = time.perf_counter() - t0_consultas
+print(f"\n⏱  Tiempo total de consultas paralelas: {t_total_consultas:.2f}s")
+print("=" * 70)
+

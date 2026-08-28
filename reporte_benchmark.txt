@@ -1,0 +1,67 @@
+========================================================================
+  REPORTE DE BENCHMARK — SISTEMA DE VENTA DE BOLETOS DE FÚTBOL
+  Generado: 2026-05-26 12:56:50
+========================================================================
+
+TIEMPOS DE INGESTA (~250,000 registros por motor)
+------------------------------------------------------------------------
+  Motor              Tiempo (s)    Tiempo (ms)     Relativo
+  --------------------------------------------------------
+  PostgreSQL             37.264        37264.0        1.45x
+  MongoDB                25.739        25739.3        1.00x
+  Neo4j                  88.264        88263.9        3.43x
+  BigQuery               41.281        41281.0        1.60x
+
+TIEMPOS DE CONSULTAS (ms)
+------------------------------------------------------------------------
+  Consulta                          PostgreSQL     MongoDB       Neo4j    BigQuery
+  --------------------------------------------------------------------------------
+  Q1 COUNT por estado                   336.4ms     1418.2ms     1622.3ms     5507.3ms
+  Q2 Ingresos por estadio               373.4ms     2604.5ms     2581.8ms     5478.0ms
+  Q3 JOIN ciudad aficionado             442.6ms      703.7ms      645.4ms     4730.6ms
+  Q4 Traversal 4 niveles               5182.8ms     4817.2ms     3004.0ms     3843.4ms
+  Q5 Top 10 aficionados                2177.8ms     1403.4ms      863.1ms     3058.3ms
+
+MOTOR MÁS RÁPIDO POR CONSULTA
+------------------------------------------------------------------------
+  Q1 COUNT por estado
+    Más rápido : PostgreSQL (336.4 ms)
+    Más lento  : BigQuery (5507.3 ms)
+    Factor     : 16.4x más lento
+
+  Q2 Ingresos por estadio
+    Más rápido : PostgreSQL (373.4 ms)
+    Más lento  : BigQuery (5478.0 ms)
+    Factor     : 14.7x más lento
+
+  Q3 JOIN ciudad aficionado
+    Más rápido : PostgreSQL (442.6 ms)
+    Más lento  : BigQuery (4730.6 ms)
+    Factor     : 10.7x más lento
+
+  Q4 Traversal 4 niveles
+    Más rápido : Neo4j (3004.0 ms)
+    Más lento  : PostgreSQL (5182.8 ms)
+    Factor     : 1.7x más lento
+
+  Q5 Top 10 aficionados
+    Más rápido : Neo4j (863.1 ms)
+    Más lento  : BigQuery (3058.3 ms)
+    Factor     : 3.5x más lento
+
+ERRORES REGISTRADOS
+------------------------------------------------------------------------
+  [ingesta] PostgreSQL: la relación «equipos» ya existe
+
+
+GRÁFICAS GENERADAS
+------------------------------------------------------------------------
+  grafica_ingesta.png              — Barras horizontales de ingesta
+  grafica_consultas_agrupadas.png  — Barras agrupadas (consultas × motores)
+  grafica_consultas_detalle.png    — Subplots individuales por consulta
+  grafica_heatmap.png              — Heatmap tiempo (rojo=lento, verde=rápido)
+  grafica_radar.png                — Spider chart de perfil de rendimiento
+
+========================================================================
+  FIN DEL REPORTE
+========================================================================

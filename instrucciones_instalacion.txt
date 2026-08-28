@@ -1,0 +1,409 @@
+================================================================
+  INSTRUCCIONES DE INSTALACIÓN
+  Sistema de Venta de Boletos de Fútbol
+  MongoDB | Neo4j | Google BigQuery
+================================================================
+
+
+================================================================
+  1. MONGODB (Base de datos Documental)
+================================================================
+
+OPCIÓN A — Instalación local en Ubuntu/Debian
+----------------------------------------------------------------
+# 1. Importar la clave GPG oficial de MongoDB
+curl -fsSL https://www.mongodb.org/static/pgp/server-7.0.asc | \
+  sudo gpg --dearmor -o /usr/share/keyrings/mongodb-server-7.0.gpg
+
+# 2. Agregar el repositorio oficial
+echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-7.0.gpg ] \
+  https://repo.mongodb.org/apt/ubuntu jammy/mongodb-org/7.0 multiverse" | \
+  sudo tee /etc/apt/sources.list.d/mongodb-org-7.0.list
+
+# 3. Actualizar e instalar
+sudo apt update
+sudo apt install -y mongodb-org
+
+# 4. Iniciar el servicio
+sudo systemctl start mongod
+sudo systemctl enable mongod          # Iniciar automáticamente al arranque
+
+# 5. Verificar que está corriendo
+sudo systemctl status mongod
+mongosh --eval "db.runCommand({ connectionStatus: 1 })"
+
+
+OPCIÓN B — Instalación local en Windows
+----------------------------------------------------------------
+1. Descargar el instalador MSI desde:
+   https://www.mongodb.com/try/download/community
+   Seleccionar: Version 7.x → Windows → MSI
+
+2. Ejecutar el instalador:
+   - Elegir "Complete" installation
+   - Marcar "Install MongoDB as a Service"
+   - Marcar "Install MongoDB Compass" (GUI opcional)
+
+3. Agregar MongoDB al PATH (si no lo hace automáticamente):
+   C:\Program Files\MongoDB\Server\7.0\bin
+
+4. Verificar instalación:
+   mongosh
+
+
+OPCIÓN C — Docker (recomendado para desarrollo)
+----------------------------------------------------------------
+# Levantar MongoDB con Docker
+docker run -d \
+  --name mongodb-futbol \
+  -p 27017:27017 \
+  -e MONGO_INITDB_ROOT_USERNAME=admin \
+  -e MONGO_INITDB_ROOT_PASSWORD=password123 \
+  -v mongo_data:/data/db \
+  mongo:7.0
+
+# Conectarse
+mongosh "mongodb://admin:password123@localhost:27017"
+
+
+CARGAR LOS DATOS EN MONGODB
+----------------------------------------------------------------
+# 1. Crear esquema y colecciones (ejecutar el archivo .js)
+mongosh futbol_tickets futbol_mongodb_schema.js
+
+# 2. Cargar colección principal de boletos (200k documentos anidados)
+mongoimport \
+  --uri "mongodb://localhost:27017/futbol_tickets" \
+  --collection boletos \
+  --file futbol_mongodb.json \
+  --jsonArray
+
+# 3. Cargar colecciones catálogo (archivos NDJSON)
+for tabla in aficionados equipos estadios secciones partidos; do
+  mongoimport \
+    --uri "mongodb://localhost:27017/futbol_tickets" \
+    --collection $tabla \
+    --file bq_${tabla}.ndjson
+done
+
+# 4. Verificar carga
+mongosh futbol_tickets --eval "db.boletos.countDocuments()"
+
+
+HERRAMIENTAS ÚTILES
+----------------------------------------------------------------
+- MongoDB Compass (GUI): https://www.mongodb.com/try/download/compass
+- mongosh (shell): incluido con la instalación
+- Driver Python:   pip install pymongo
+- Documentación:   https://www.mongodb.com/docs/manual/
+
+
+================================================================
+  2. NEO4J (Base de datos Orientada a Grafos)
+================================================================
+
+OPCIÓN A — Instalación local en Ubuntu/Debian
+----------------------------------------------------------------
+# 1. Agregar repositorio oficial de Neo4j
+wget -O - https://debian.neo4j.com/neotechnology.gpg.key | \
+  sudo gpg --dearmor -o /usr/share/keyrings/neo4j.gpg
+
+echo "deb [signed-by=/usr/share/keyrings/neo4j.gpg] \
+  https://debian.neo4j.com stable latest" | \
+  sudo tee /etc/apt/sources.list.d/neo4j.list
+
+# 2. Instalar Java (requisito) y Neo4j
+sudo apt update
+sudo apt install -y openjdk-17-jdk neo4j
+
+# 3. Iniciar el servicio
+sudo systemctl start neo4j
+sudo systemctl enable neo4j
+
+# 4. Cambiar contraseña inicial (usuario: neo4j, pass inicial: neo4j)
+cypher-shell -u neo4j -p neo4j \
+  "ALTER CURRENT USER SET PASSWORD FROM 'neo4j' TO 'tu_password_nueva';"
+
+# 5. Acceder al browser
+#    Abrir en navegador: http://localhost:7474
+#    Usuario: neo4j | Contraseña: la que definiste
+
+
+OPCIÓN B — Instalación local en Windows
+----------------------------------------------------------------
+1. Descargar desde:
+   https://neo4j.com/deployment-center/#community
+   Seleccionar: Neo4j Community Edition → Windows ZIP
+
+2. Descomprimir en C:\neo4j\
+
+3. Agregar al PATH: C:\neo4j\bin
+
+4. Instalar como servicio Windows:
+   neo4j install-service
+   neo4j start
+
+5. Abrir browser: http://localhost:7474
+   Credenciales iniciales: neo4j / neo4j
+
+
+OPCIÓN C — Docker (recomendado para desarrollo)
+----------------------------------------------------------------
+docker run -d \
+  --name neo4j-futbol \
+  -p 7474:7474 -p 7687:7687 \
+  -e NEO4J_AUTH=neo4j/password123 \
+  -v neo4j_data:/data \
+  -v neo4j_logs:/logs \
+  neo4j:5.x-community
+
+# Acceder al browser: http://localhost:7474
+
+
+OPCIÓN D — Neo4j Aura (nube gratuita, sin instalación)
+----------------------------------------------------------------
+1. Ir a: https://neo4j.com/cloud/platform/aura-graph-database/
+2. Crear cuenta gratuita
+3. Crear instancia "AuraDB Free"
+4. Guardar las credenciales de conexión generadas automáticamente
+5. Conectarse con neo4j-driver Python usando la URI proporcionada
+
+
+CARGAR LOS DATOS EN NEO4J
+----------------------------------------------------------------
+# 1. Crear constraints e índices + nodos catálogo
+cypher-shell -u neo4j -p tu_password \
+  -f futbol_neo4j_schema.cypher
+
+# 2. Instalar driver Python y cargar datos masivos
+pip install neo4j
+
+# Ejecutar el script de carga (incluido en futbol_neo4j_schema.cypher)
+python3 futbol_neo4j_load.py
+
+# 3. Verificar desde Neo4j Browser (http://localhost:7474)
+MATCH (b:Boleto) RETURN count(b);
+MATCH (a:Aficionado) RETURN count(a);
+
+
+CONFIGURACIÓN DE MEMORIA (para datasets grandes)
+----------------------------------------------------------------
+# Editar: /etc/neo4j/neo4j.conf  (Linux)
+#         C:\neo4j\conf\neo4j.conf  (Windows)
+
+server.memory.heap.initial_size=1G
+server.memory.heap.max_size=4G
+server.memory.pagecache.size=2G
+
+# Reiniciar después de cambios
+sudo systemctl restart neo4j
+
+
+HERRAMIENTAS ÚTILES
+----------------------------------------------------------------
+- Neo4j Browser:     http://localhost:7474 (incluido)
+- Neo4j Bloom:       visualización avanzada de grafos
+- cypher-shell:      cliente de línea de comandos (incluido)
+- Driver Python:     pip install neo4j
+- Documentación:     https://neo4j.com/docs/
+
+
+================================================================
+  3. GOOGLE BIGQUERY (Base de datos Columnar en la nube)
+================================================================
+
+PREREQUISITO — Cuenta de Google Cloud
+----------------------------------------------------------------
+1. Ir a: https://console.cloud.google.com/
+2. Crear una cuenta (requiere tarjeta, pero hay $300 USD de crédito gratis)
+3. Crear un nuevo proyecto:
+   - Menú → "IAM & Admin" → "Create Project"
+   - Nombre sugerido: futbol-tickets-bd
+   - Anotar el PROJECT_ID generado
+
+
+PASO 1 — Habilitar BigQuery API
+----------------------------------------------------------------
+1. En Google Cloud Console:
+   Menú → "APIs & Services" → "Enable APIs and Services"
+2. Buscar "BigQuery API" → Habilitar
+3. También habilitar "Cloud Storage API" (para subir archivos)
+
+
+PASO 2 — Instalar Google Cloud SDK (gcloud)
+----------------------------------------------------------------
+# Ubuntu/Debian
+curl https://sdk.cloud.google.com | bash
+exec -l $SHELL
+gcloud init
+
+# Windows
+# Descargar el instalador desde:
+# https://cloud.google.com/sdk/docs/install#windows
+# Ejecutar GoogleCloudSDKInstaller.exe
+# Abrir "Google Cloud SDK Shell" y ejecutar: gcloud init
+
+# Autenticarse
+gcloud auth login
+gcloud config set project tu_project_id
+
+
+PASO 3 — Crear el Dataset en BigQuery
+----------------------------------------------------------------
+# Desde terminal
+bq mk \
+  --dataset \
+  --location=US \
+  --description "Sistema de Venta de Boletos de Fútbol" \
+  tu_project_id:futbol_tickets
+
+# O desde la consola web:
+#   BigQuery → "Add Data" → "Create Dataset"
+#   Dataset ID: futbol_tickets
+#   Location: United States (US)
+
+
+PASO 4 — Crear las tablas (ejecutar el DDL)
+----------------------------------------------------------------
+# Opción A: desde terminal
+bq query \
+  --use_legacy_sql=false \
+  --project_id=tu_project_id \
+  < futbol_bigquery_schema.sql
+
+# Opción B: desde BigQuery Console (web)
+#   1. Ir a https://console.cloud.google.com/bigquery
+#   2. Seleccionar el dataset futbol_tickets
+#   3. Click en "Query" → pegar el contenido del .sql → Run
+
+
+PASO 5 — Cargar los archivos NDJSON
+----------------------------------------------------------------
+# Subir archivos a Google Cloud Storage primero (para archivos grandes)
+gsutil mb gs://tu_project_id-futbol-data/
+gsutil cp bq_*.ndjson gs://tu_project_id-futbol-data/
+
+# Cargar cada tabla desde GCS
+bq load --source_format=NEWLINE_DELIMITED_JSON --replace \
+  futbol_tickets.aficionados \
+  gs://tu_project_id-futbol-data/bq_aficionados.ndjson
+
+bq load --source_format=NEWLINE_DELIMITED_JSON --replace \
+  futbol_tickets.equipos \
+  gs://tu_project_id-futbol-data/bq_equipos.ndjson
+
+bq load --source_format=NEWLINE_DELIMITED_JSON --replace \
+  futbol_tickets.estadios \
+  gs://tu_project_id-futbol-data/bq_estadios.ndjson
+
+bq load --source_format=NEWLINE_DELIMITED_JSON --replace \
+  futbol_tickets.secciones \
+  gs://tu_project_id-futbol-data/bq_secciones.ndjson
+
+bq load --source_format=NEWLINE_DELIMITED_JSON --replace \
+  futbol_tickets.partidos \
+  gs://tu_project_id-futbol-data/bq_partidos.ndjson
+
+bq load --source_format=NEWLINE_DELIMITED_JSON --replace \
+  futbol_tickets.boletos \
+  gs://tu_project_id-futbol-data/bq_boletos.ndjson
+
+# Verificar carga
+bq query --use_legacy_sql=false \
+  "SELECT COUNT(*) as total FROM \`futbol_tickets.boletos\`"
+
+
+PASO 6 — Instalar cliente Python para BigQuery
+----------------------------------------------------------------
+pip install google-cloud-bigquery
+pip install google-cloud-bigquery[pandas]    # para DataFrames
+pip install db-dtypes                         # tipos de datos BQ
+
+# Autenticación desde código Python:
+# Opción A (desarrollo local): usar credenciales de gcloud
+gcloud auth application-default login
+
+# Opción B (producción): Service Account
+#   IAM → Service Accounts → Create → Descargar JSON
+#   export GOOGLE_APPLICATION_CREDENTIALS="ruta/al/archivo.json"
+
+
+EJEMPLO DE CONEXIÓN PYTHON A BIGQUERY
+----------------------------------------------------------------
+from google.cloud import bigquery
+import time
+
+client = bigquery.Client(project="tu_project_id")
+
+query = """
+    SELECT nombre_estadio, SUM(precio_pagado) AS ingresos
+    FROM `futbol_tickets.boletos`
+    GROUP BY nombre_estadio
+    ORDER BY ingresos DESC
+    LIMIT 10
+"""
+
+inicio = time.time()
+df = client.query(query).to_dataframe()
+fin = time.time()
+
+print(df)
+print(f"Tiempo: {fin - inicio:.3f}s")
+
+
+HERRAMIENTAS ÚTILES
+----------------------------------------------------------------
+- BigQuery Console:  https://console.cloud.google.com/bigquery
+- Looker Studio:     https://lookerstudio.google.com (dashboards gratis)
+- bq CLI:            incluido en Google Cloud SDK
+- Driver Python:     pip install google-cloud-bigquery
+- Documentación:     https://cloud.google.com/bigquery/docs
+
+
+================================================================
+  RESUMEN DE PUERTOS Y CONEXIONES
+================================================================
+
+ Motor       | Puerto  | URI de conexión
+ ------------|---------|------------------------------------------
+ PostgreSQL  |  5432   | postgresql://user:pass@localhost:5432/db
+ MongoDB     | 27017   | mongodb://user:pass@localhost:27017/db
+ Neo4j HTTP  |  7474   | http://localhost:7474  (Browser)
+ Neo4j Bolt  |  7687   | bolt://localhost:7687  (Driver)
+ BigQuery    |   N/A   | GCP Project ID (autenticación gcloud)
+
+
+================================================================
+  VERSIONES MÍNIMAS RECOMENDADAS
+================================================================
+
+ Herramienta         | Versión mínima | Versión recomendada
+ --------------------|----------------|--------------------
+ Python              | 3.9            | 3.11+
+ PostgreSQL          | 13             | 16
+ MongoDB             | 6.0            | 7.0
+ Neo4j               | 5.0            | 5.x Community
+ Google Cloud SDK    | 400+           | última disponible
+ pymongo             | 4.0            | 4.6+
+ neo4j (driver)      | 5.0            | 5.x
+ google-cloud-bigquery | 3.0          | 3.x
+
+
+================================================================
+  ORDEN DE EJECUCIÓN RECOMENDADO PARA EL PROYECTO
+================================================================
+
+1. [ ] Instalar PostgreSQL  → ejecutar futbol_ddl.sql
+2. [ ] Cargar SQL data      → ejecutar futbol_inserts.sql
+3. [ ] Instalar MongoDB     → ejecutar futbol_mongodb_schema.js
+4. [ ] Cargar MongoDB       → mongoimport futbol_mongodb.json
+5. [ ] Instalar Neo4j       → ejecutar futbol_neo4j_schema.cypher
+6. [ ] Cargar Neo4j         → python3 futbol_neo4j_load.py
+7. [ ] Crear proyecto GCP   → habilitar BigQuery API
+8. [ ] Crear dataset BQ     → ejecutar futbol_bigquery_schema.sql
+9. [ ] Cargar BigQuery      → bq load bq_*.ndjson
+10.[ ] Ejecutar benchmarks  → scripts Python de comparación
+
+================================================================
+  FIN DEL DOCUMENTO
+================================================================
