@@ -81,22 +81,21 @@ Sistema de boletaje con seis entidades: equipos, estadios, secciones, partidos, 
 
 ```
 ├── benchmark_futbol.ipynb           # Orquestador del benchmark
-├── esquemas/
-│   ├── futbol_ddl.sql               # PostgreSQL — DDL normalizado
-│   ├── futbol_bigquery_schema.sql   # BigQuery — esquema analítico
-│   ├── futbol_mongodb_schema.js     # MongoDB — colecciones y validadores
-│   ├── futbol_neo4j_schema.cypher   # Neo4j — nodos y relaciones
-│   └── futbol_prolog.pl             # Prolog — hechos y reglas
-├── datos/
-│   └── bq_*.ndjson                  # Semillas (5 archivos)
-├── resultados/
-│   ├── reporte_benchmark.txt        # Tiempos crudos
-│   ├── reporte_doc.pdf              # Reporte formal
-│   └── graficas/                    # 5 visualizaciones
+├── futbol_inserts.sql               # PostgreSQL: datos de prueba
+├── futbol_bigquery_schema.sql       # BigQuery: esquema analítico
+├── futbol_mongodb_schema.js         # MongoDB: colecciones y validadores
+├── futbol_neo4j_schema.cypher       # Neo4j: nodos y relaciones
+├── futbol_prolog.pl                 # Prolog: hechos y reglas
+├── reporte_benchmark.txt            # Tiempos crudos
+├── graficas/                        # Gráficas del benchmark y del dashboard
 └── docs/
+    ├── reporte_doc.pdf              # Reporte formal
+    ├── reporte_pagina.html          # Reporte como página web
     ├── futbol_SQL_vs_Prolog.pdf     # Comparación de paradigmas
     └── instrucciones_instalacion.txt
 ```
+
+Los esquemas se quedan en la raíz porque el notebook los lee desde la carpeta en la que se ejecuta.
 
 ---
 
@@ -119,9 +118,11 @@ equipo cambiarán las magnitudes, aunque el patrón relativo debería sostenerse
 
 ## Gráficas incluidas
 
-`grafica_ingesta.png` · `grafica_consultas_agrupadas.png` · `grafica_consultas_detalle.png` ·
+En `graficas/`: `grafica_ingesta.png` · `grafica_consultas_agrupadas.png` · `grafica_consultas_detalle.png` ·
 `grafica_heatmap.png` (rojo = lento, verde = rápido) · `grafica_radar.png` (perfil de rendimiento
 por motor)
+
+![Mapa de calor de tiempos por motor y consulta](graficas/grafica_heatmap.png)
 
 ---
 
